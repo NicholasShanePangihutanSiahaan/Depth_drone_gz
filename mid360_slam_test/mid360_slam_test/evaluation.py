@@ -41,6 +41,7 @@ class Evaluation:
         self.active = None
         self.seen_commands = {}
         self.closed = False
+        self.loop_supported = True
 
     @property
     def spec(self):
@@ -50,6 +51,8 @@ class Evaluation:
         previous_receipt = self.receipt
         previous_status = self.latest
         self.latest, self.receipt = status, now
+        if 'loop_closure_supported' in status:
+            self.loop_supported = bool(status['loop_closure_supported'])
         valid = status.get('valid') and status.get('tracking') == 'TRACKING'
         if not valid:
             if self.active and self.phase in ('RUNNING', 'FINISHING', 'WAIT_LOOP'):
@@ -139,6 +142,8 @@ class Evaluation:
                             raise ValueError('invalid_reference')
                         self.spec[key] = value
             elif action == 'start':
+                if self.spec['kind'] == 'loop' and not self.loop_supported:
+                    raise ValueError('backend_does_not_support_loop_closure')
                 if self.phase != 'READY':
                     raise ValueError('stage_not_ready')
                 if not command.get('reference_confirmed'):
@@ -202,6 +207,10 @@ class Evaluation:
         return result
 
     def tick(self, now):
+        if self.phase == 'READY' and self.spec['kind'] == 'loop' and not self.loop_supported:
+            self.results.append(dict(stage=self.spec['name'], status='NOT TESTED',
+                                     reason='backend_does_not_support_loop_closure'))
+            self.phase = 'REVIEW'
         if self.active and self.phase in ('RUNNING', 'FINISHING', 'WAIT_LOOP'):
             if not self.fresh(now):
                 self.active['invalid_reasons'].add('stale_or_lost_tracking')
@@ -300,7 +309,8 @@ class Evaluation:
         a = self.active
         return dict(phase=self.phase, stage=self.spec['name'] if not self.closed else 'session_complete',
             index=self.index, reference=self.spec, tracking_fresh=bool(self.fresh(now)),
-            can_start=bool(self.phase == 'READY' and self.settled(now)),
+            can_start=bool(self.phase == 'READY' and self.settled(now)
+                           and (self.spec['kind'] != 'loop' or self.loop_supported)),
             elapsed_s=now-a['started_wall'] if a else None,
             wait_remaining_s=max(0.,self.c['loop_wait_s']-(now-a['finish_requested']))
                 if a and self.phase=='WAIT_LOOP' else None,

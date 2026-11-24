@@ -56,9 +56,21 @@ def test_full_pipeline_sensor_to_estimator_stage_results_bag_and_map(tmp_path):
                 imus.publish(imu);spin(executor,.008)
             cloud=point_cloud2.create_cloud_xyz32(imu.header,transform(inverse(pose([x,0,0])),world).tolist())
             clouds.publish(cloud);spin(executor,.025)
+            # The estimator worker is asynchronous. Wait for this scan rather
+            # than replacing the trajectory under CPU load (e.g. headless GZ).
+            if nodes[2].imu_history:
+                target=imu.header.stamp.sec+imu.header.stamp.nanosec*1e-9
+                deadline=time.monotonic()+.8
+                while (not nodes[2].last_status or nodes[2].last_status['stamp']<target-1e-8
+                       or not nodes[3].engine.latest or nodes[3].engine.latest.get('stamp',0)<target-1e-8) and time.monotonic()<deadline:
+                    spin(executor,.01)
+                assert nodes[2].last_status and nodes[2].last_status['stamp']>=target-1e-8,nodes[2].last_status
         for _ in range(18):publish()
         estimator,evaluator=nodes[2],nodes[3]
         assert estimator.last_status and estimator.last_status['valid'],estimator.last_status
+        deadline=time.monotonic()+3.
+        while not evaluator.engine.view(time.monotonic())['can_start'] and time.monotonic()<deadline:
+            publish()
         assert evaluator.engine.view(time.monotonic())['can_start']
         def command(action,**kwargs):
             identifier=uuid.uuid4().hex

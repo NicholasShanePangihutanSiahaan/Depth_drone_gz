@@ -6,13 +6,18 @@ tidak menggunakan MAVROS, FCU, GPS atau ground truth simulator. Gunakan Jetson
 melalui NoMachine untuk melihat RViz, dengan dua terminal terpisah untuk log dan
 menu pengujian. Driver Livox berjalan di terminal ketiga.
 
-**Backend yang disertakan adalah eksperimen**: ICP point-to-point dengan prediksi
+**Backend default adalah eksperimen**: ICP point-to-point dengan prediksi
 rotasi IMU, keyframe, pencarian loop berdasarkan kedekatan pose, pencocokan dua
 arah, dan optimasi pose graph SE(3). Ini bukan implementasi FAST-LIO/GLIM atau
 LIO tightly coupled. Tidak ada deskew per titik, descriptor place recognition,
 relocalisation global, atau covariance terkalibrasi. Posisinya adalah posisi
 **pusat LiDAR**, belum pusat badan drone. Ini implementasi awal yang dapat
 dijalankan/dievaluasi, bukan bukti akurasi hardware ataupun izin terbang.
+
+Backend **BIEVR-LIO resmi** tersedia melalui launch terpisah. Backend ini memakai
+deskew dan estimasi LiDAR–IMU upstream; lihat bagian
+[BIEVR-LIO dan Gazebo headless](#backend-bievr-lio-dan-validasi-gazebo-headless).
+Keterbatasan ICP pada paragraf di atas tidak menyatakan kemampuan BIEVR-LIO.
 
 ## Alur dan node
 
@@ -498,3 +503,201 @@ Dasar implementasi: hubungan odometry edge/loop constraint/pose graph pada
 optimasi [SciPy least_squares](https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.least_squares.html).
 Implementasi lokal tidak mereproduksi klaim performa metode lain. Hasil software
 dan tahap hardware yang belum diuji ada pada `VALIDATION.md`.
+
+## Backend BIEVR-LIO dan validasi Gazebo headless
+
+BIEVR-LIO tersedia sebagai backend **pilihan**, terpisah dari ICP eksperimen.
+Hasil validasi 25 November 2026 dicatat pada `VALIDATION.md`; PASS simulasi tidak
+menyatakan hardware siap terbang.
+Source resmi dipin ke commit `2306022e341e98ce84244f92ba7d26f047b41dbc`.
+FAST-LIO2 belum diintegrasikan: repository resmi yang direkomendasikan masih
+memerlukan pemilihan port ROS 2/MID-360 yang diverifikasi. BIEVR dipilih dahulu
+karena memiliki antarmuka ROS 2 resmi. Tidak ada node FCU, arming, atau misi
+penerbangan pada launch baru.
+
+Aliran program:
+
+```text
+raw LiDAR + raw IMU -----> recorder (pesan asli tetap utuh)
+          |
+          v
+bievr_input_bridge -- self-filter, waktu tiap titik, g -> m/s²
+          |
+          v
+BIEVR-LIO resmi (deskew + estimasi LiDAR/IMU)
+          |
+          v
+bievr_output_adapter -- pasangan cloud/odom akhir scan, transform IMU -> LiDAR
+          |
+          +--> monitor + evaluator + follow_view + recorder
+```
+
+`/bievr_test/lidar` memakai XYZ/intensity/t, dengan `t` uint32 nanodetik relatif
+header, disalin dari waktu sensor asli. Informasi waktu **tidak** dibuat dari
+urutan titik atau frekuensi scan. `/bievr_test/imu` memakai m/s² dan rad/s;
+orientasi identitas driver tidak dianggap pengukuran orientasi. Seluruh input
+mentah tetap disimpan sebelum konversi/filter. Bridge menunggu kalibrasi diam
+sebelum meneruskan IMU dan cloud ke backend. BIEVR kemudian melakukan
+inisialisasinya sendiri; tetap diam sampai tracking siap.
+
+Pose native BIEVR berada di pusat **IMU**, timestamp **akhir scan**. Adapter
+menghitung `T_WORLD_LIDAR = T_WORLD_IMU @ T_IMU_LIDAR`, termasuk lever arm pada
+kecepatan. Cloud terdaftar dan odometry harus mempunyai timestamp yang sama dan
+cocok dengan scan yang benar-benar diteruskan bridge. Cloud untuk follow_view
+adalah hasil deskew pada akhir scan, bukan cloud awal yang ditempeli pose baru.
+Frame `slam_odom` memakai datum yang sama dengan `bievr_odom` melalui TF identity
+tercatat; itu tidak memperbaiki ketidakselarasan sensor. `slam_map` pada backend
+ini hanyalah alias odom, tanpa koreksi loop.
+
+**Batas penting:** antarmuka upstream yang dipin belum menerbitkan status
+konvergensi/kualitas registrasi atau covariance terkalibrasi. Status TRACKING
+adapter berarti pasangan output segar, finite, frame/sumber/timestamp cocok,
+dan lolos gate loncatan pose; bukan sertifikat kualitas estimasi internal.
+Log menyebut `quality_not_exposed`. Kehilangan output/input atau loncatan pose
+setelah tracking dikunci LOST dan memerlukan sesi baru. Loop closure **belum
+tersedia**; tahap tersebut otomatis NOT TESTED dengan alasan backend tidak
+mendukungnya. Kembali ke titik awal tidak dibuat menjadi event loop.
+
+### Instalasi backend terisolasi
+
+Di Jetson, gunakan terminal SSH dengan ROS Humble dan **overlay Livox yang sudah
+terbukti bekerja**. Hindari mencampur workspace driver lama dan DTETI.
+
+```bash
+source /opt/ros/humble/setup.bash
+source /home/palmbee1/DTETI-WS/vslam-stress/src/ws_livox/install/local_setup.bash
+export PYTHONNOUSERSITE=1
+sudo apt install build-essential cmake git python3-colcon-common-extensions \
+  libeigen3-dev libtbb-dev libyaml-cpp-dev ros-humble-rosbag2-cpp \
+  ros-humble-rosbag2-storage
+cd ~/mid360_test_ws
+bash mid360_slam_test/scripts/build_bievr_backend.sh
+```
+
+Script membangun Ceres 2.2.0 dengan static PIC/miniglog dan BIEVR di
+`~/mid360_bievr_backend`, tanpa sudo, tanpa mengganti library Python/Ceres sistem.
+Jumlah job default 2, atur `BIEVR_BUILD_JOBS=1` bila RAM build terbatas.
+Prefix bisa diubah melalui `BIEVR_WORKSPACE`. Source dependency yang sudah ada
+namun berbeda commit/berubah akan ditolak, bukan di-reset. Script menghasilkan
+manifest commit yang diverifikasi launch. Kemudian build ulang dua package tes:
+
+```bash
+source ~/mid360_bievr_backend/install/setup.bash
+cd ~/mid360_test_ws
+colcon --log-base log_slam_test build --base-paths mid360_test mid360_slam_test \
+  --packages-select mid360_test mid360_slam_test --build-base build_slam_test \
+  --install-base install_slam_test --symlink-install
+source install_slam_test/local_setup.bash
+```
+
+### Hardware: konfirmasi yang belum boleh diasumsikan
+
+Salin `config/bievr_hardware.yaml` ke file konfigurasi operator. Dua flag awal
+`mounting_confirmed` dan `lio_extrinsics_confirmed` sengaja false. Isi **extrinsic
+internal** `lio_T_imu_lidar_translation_m` dan
+`lio_T_imu_lidar_rotation_rpy_deg` dari data pabrikan/kalibrasi sensor yang benar.
+Nol adalah placeholder, bukan hasil pengukuran. Pitch mount 20 derajat dan pusat
+bola Z=-16 cm tidak boleh dipakai sebagai extrinsic internal tersebut.
+
+PointCloud2 Livox yang diverifikasi pada source upstream memakai `timestamp`
+FLOAT64 berisi waktu absolut nanodetik. Fork driver dapat berbeda: periksa
+field dan nilai aktual terlebih dahulu. Default `lio_pc2_time_encoding` adalah
+`absolute_nanoseconds`, bukan tebakan otomatis. Tersedia pula
+`absolute_seconds`, `relative_nanoseconds`, dan `relative_seconds`; konfigurasi
+yang tidak cocok akan ditolak. `CustomMsg` menggunakan timebase/offset_time asli.
+Rosbag XYZ-only tanpa waktu tiap titik tidak cukup untuk uji deskew LIO.
+
+Hentikan launch ICP lama sebelum menjalankan backend baru. Pertahankan satu
+driver. Setelah konfigurasi diperiksa, semua terminal pada mesin Jetson memakai
+ROS_DOMAIN_ID dan ROS_LOCALHOST_ONLY yang sama:
+
+```bash
+export ROS_DOMAIN_ID=102 ROS_LOCALHOST_ONLY=1 PYTHONNOUSERSITE=1
+ros2 launch mid360_slam_test bievr_hardware_test.launch.py \
+  config:=$HOME/mid360_bievr_hardware.yaml rviz:=false
+```
+
+Menu tetap `ros2 run mid360_slam_test test_controller`. RViz dapat dibuka dari
+NoMachine dengan `follow_view.rviz` setelah source overlay yang sama. Raw bag,
+konfigurasi, manifest kode, trajectory TUM, log terminal, dan hasil evaluator
+berada pada folder sesi yang dicetak saat startup. Jangan menjalankan dua
+backend dalam domain yang sama. Gate hardware tetap menolak simulation time,
+topic simulator, dan sumber sensor yang tidak disetujui.
+
+### Simulasi: headless, tanpa menjalankan loop misi lama
+
+Hanya membutuhkan Gazebo Harmonic (`gz sim 8`), Python bindings
+`gz.transport13`/`gz.msgs10`, ROS Humble, dan backend yang sudah dibuild. Tidak
+memakai SITL, MAVROS, GPS, atau ArduPilot. World dan rig sensor khusus berada di
+`config/bievr_validation.sdf`. Posisi simulator hanya masuk file audit dan topic
+`/simulation/reference_odom`; script memeriksa subscription estimator agar tidak
+menerima referensi ini. Rig diberi perintah kecepatan **hanya melalui transport
+Gazebo**. Tidak ada publisher setpoint drone nyata.
+
+```bash
+source /opt/ros/humble/setup.bash
+source ~/mid360_bievr_backend/install/setup.bash
+source ~/mid360_test_ws/install_slam_test/local_setup.bash
+export PYTHONNOUSERSITE=1
+cd ~/mid360_test_ws
+python3 mid360_slam_test/scripts/run_bievr_gazebo.py \
+  --stationary-only --output reports/slam_test/bievr_stationary_01
+# Setelah uji diam lolos, gerakan terukur lengkap:
+python3 mid360_slam_test/scripts/run_bievr_gazebo.py \
+  --output reports/slam_test/bievr_motion_01
+```
+
+Kedua perintah selalu memakai server Gazebo `-s --headless-rendering`, tidak
+membuka GUI atau RViz. Partition dibuat unik; ROS domain pengujian 197 dan domain
+tes unit 198 harus khusus untuk tes ini. Semua proses yang dibuat script akan
+ditutup saat selesai/gagal. Folder output harus baru agar hasil lama tidak
+tertimpa. Gerakan mencakup diam, maju/mundur, kiri/kanan, naik/turun, yaw 360°,
+pitch, dan kembali diam. Report `result.json` berisi error posisi/orientasi
+p50/p95/maksimum per fase, jumlah pesan, status recorder, dan keterbatasan.
+`reference.jsonl` dan `accuracy.jsonl` memungkinkan pemeriksaan ulang. Hanya yaw
+awal dan translasi yang disejajarkan untuk evaluasi; error roll/pitch tidak
+"diratakan" memakai ground truth. Gerakan referensi berasal dari odometry
+Gazebo aktual, bukan diasumsikan sama dengan perintah.
+
+Gate awal fixture adalah error posisi maksimum 15 cm dan orientasi 3 derajat:
+regression gate skala tiga pixel peta 5 cm, **bukan batas aman penerbangan**.
+Keduanya dapat dikonfigurasi dengan `--position-limit-m` dan
+`--angle-limit-deg`. Fase tanpa sampel estimasi yang cukup tidak bisa PASS.
+
+**Keterbatasan simulasi:** LiDAR adalah ray grid reguler, 360x16 sampel dengan
+FOV nominal -7..52 derajat, noise range 1 cm, bukan pola nonrepetitif MID-360.
+Seluruh ray dalam satu scan dicapture serentak. Exception `t=0` hanya diizinkan
+pada mode `simulation` yang memakai simulation time; hardware/replay menolaknya.
+Karena itu PASS Gazebo belum memvalidasi deskew rolling acquisition nyata,
+kalibrasi fisik, driver Ethernet, beban/suhu Jetson, atau keselamatan terbang.
+
+Untuk menyertakan injeksi hilangnya aliran cloud pada tes headless, gunakan:
+
+```bash
+python3 mid360_slam_test/scripts/run_bievr_gazebo.py --dropout-test \
+  --output reports/slam_test/bievr_motion_dropout_01
+```
+
+Injeksi hanya menahan publikasi cloud ROS simulator selama empat detik; clock
+serta IMU tetap berjalan. Gate memeriksa estimator invalid dan cloud follow
+terakhir kosong. Ini tidak memutus Ethernet, sensor, atau FCU fisik.
+Script juga memeriksa gerakan acuan aktual: translasi harus mencapai sekurangnya
+70% jarak nominal fase, yaw harus mendekati 360° (toleransi 10°), dan fase pitch
+harus benar-benar berubah sekurangnya 12°. Jadi dunia yang gagal bergerak tidak
+dapat menghasilkan PASS hanya karena estimator tetap diam.
+
+`pipeline_callback_to_result_wall_ms` pada report mengukur callback input bridge
+sampai pasangan output backend diproses adapter menggunakan monotonic clock
+pada host yang sama. Waktu akuisisi sensor, jaringan/driver sebelum callback,
+dan rendering GUI tidak termasuk. Timing internal BIEVR per tahap tersedia di
+log upstream sebagai count/mean/std/min/max; p50/p95 tahap internal tidak
+diterbitkan dan tidak dikarang. Planner/kontrol/setpoint FCU tidak dijalankan.
+
+Untuk replay rekaman hardware, gunakan `bievr_replay_test.launch.py` dengan
+salinan config replay yang berisi extrinsic/unit/encoding sesuai rekaman, pada
+ROS domain lain dari driver hardware aktif. Putar **hanya** topic LiDAR dan IMU
+asli menggunakan `ros2 bag play ... --clock --topics /livox/lidar /livox/imu`.
+Jangan memutar ulang TF atau status estimator lama ke domain uji baru. Rekaman
+Gazebo dengan waktu serentak hanya dapat diputar pada launch **simulation**,
+dengan allowlist publisher disesuaikan menjadi `rosbag2_player`; exception
+timing tersebut tetap dilarang pada replay hardware.

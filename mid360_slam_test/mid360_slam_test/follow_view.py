@@ -45,6 +45,7 @@ class FollowView(SlamNode):
         self.last_stamp, self.last_receipt = -math.inf, None
         self.center = np.zeros(3)
         self.active = False
+        self.rotation_source = 'waiting_for_estimator'
         self.tf = TransformBroadcaster(self)
         self.points_pub = self.create_publisher(PointCloud2, '/slam_test/follow_points', sensor_qos(2))
         self.markers_pub = self.create_publisher(MarkerArray, '/slam_test/follow_markers', latched())
@@ -66,6 +67,7 @@ class FollowView(SlamNode):
             status = json.loads(msg.data)
             if not isinstance(status, dict):
                 raise ValueError('status must be an object')
+            self.rotation_source = status.get('backend', 'existing_ICP_IMU_local_pose')
             if not status.get('valid') or status.get('local') is None:
                 self.invalidate(status.get('reason', 'tracking_invalid'))
                 return
@@ -133,8 +135,9 @@ class FollowView(SlamNode):
         if changed:
             self.get_logger().info('Follow view: '+('TRACKING' if valid else 'NOT READY')+' | '+reason)
         state = dict(valid=valid, reason=reason, world_frame='slam_odom',
-            camera_target='slam_test_follow', rotation_source='existing_ICP_IMU_local_pose',
-            gravity_reference='stationary_IMU_initialization_not_continuous_gravity_fusion',
+            camera_target='slam_test_follow', rotation_source=getattr(self,'rotation_source','existing_ICP_IMU_local_pose'),
+            gravity_reference=('backend_LIO_gravity_estimate' if getattr(self,'rotation_source','')=='BIEVR-LIO'
+                               else 'stationary_IMU_initialization_not_continuous_gravity_fusion'),
             sensor_to_screen_latency_measured=False,
             hardware_validated=False, **extra)
         self.state_pub.publish(json_message(state))

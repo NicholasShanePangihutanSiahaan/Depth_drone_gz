@@ -117,3 +117,91 @@ Sembilan tes pembaca suhu lulus, termasuk reproduksi exception dari log operator
 serta regression test callback monitor untuk memastikan logging tetap berlanjut.
 Pengujian ulang pada Jetson masih NOT TESTED. Warning ketidakcocokan NumPy/SciPy
 dan penolakan publisher perlu didiagnosis terpisah tanpa melonggarkan allowlist.
+
+## 2026-11-25 — BIEVR-LIO dan Gazebo headless
+
+Backend opsional BIEVR-LIO resmi diintegrasikan pada commit upstream
+`2306022e341e98ce84244f92ba7d26f047b41dbc`, dengan Ceres 2.2.0 static PIC dalam
+prefix dependency terisolasi. Tidak mengganti library global atau estimator
+ICP lama. FAST-LIO2 belum diimplementasikan. Launch hardware/replay/simulation
+terpisah; hardware tetap menolak simulation time, topic simulator, dan exception
+timing serentak. Extrinsic internal nol tetap placeholder dan hardware menolak
+startup sebelum operator mengonfirmasi extrinsic yang benar.
+
+Implementasi mencakup bridge input bertimestamp per titik, konversi g ke m/s²,
+filter bola pusat (0,0,-16) cm/radius 44 cm di frame native, adapter pose IMU ke
+LiDAR beserta lever arm kecepatan, pasangan cloud/odom akhir scan, recorder raw,
+monitor, menu evaluator, dan tampilan mengikuti posisi dengan acuan gravitasi.
+Backend tidak menyediakan loop closure; evaluator menandainya NOT TESTED.
+Upstream juga belum mengekspos kualitas konvergensi/covariance pada topic ROS;
+TRACKING adapter hanya menunjukkan output cocok, fresh, finite, dan lolos
+pemeriksaan frame/sumber/loncatan, bukan jaminan kualitas registrasi internal.
+
+Pengujian menggunakan world/rig khusus, Gazebo Sim 8.15.0 **server-only** dengan
+`-s --headless-rendering`, tanpa jendela Gazebo/RViz, SITL, MAVROS, atau misi lama.
+Partition unik dan domain ROS 197 memisahkan pengujian dari sesi lain. Domain
+198 dipakai untuk unit/integrasi sintetis. Acuan simulator hanya masuk audit;
+subscription backend/bridge diperiksa agar tidak menerima ground truth.
+
+| Pemeriksaan | Status | Bukti |
+|---|---|---|
+| Unit/integrasi ROS kedua package | PASS | 116 tes, 0 gagal/skip, JUnit tersimpan |
+| Build Ceres/BIEVR-LIO ROS 2 | PASS | tiga package upstream dibuild dan executable asli dipakai |
+| Diam 15 detik waktu simulasi | PASS | error posisi maks 1,78 mm; orientasi maks 0,0293° |
+| Gerakan lengkap + injeksi dropout | PASS | 66 detik simulasi, 135,87 detik waktu nyata |
+| Error posisi gerakan | PASS pada gate fixture 15 cm | p50 9,35 cm; p95 11,13 cm; maks 12,78 cm |
+| Error orientasi gerakan | PASS pada gate fixture 3° | p50 0,777°; p95 1,261°; maks 1,351° |
+| Gerakan simulator benar-benar terjadi | PASS | maju/mundur ~0,997 m; kiri/kanan ~0,59 m; naik/turun ~0,297 m; yaw 359,64°; pitch 17,06° |
+| Injeksi dropout software | PASS | 40 cloud ditahan, estimator LOST, cloud follow kosong |
+| Recorder sesi akhir | PASS | 38.821 pesan ditulis, drop antrean recorder 0, closed=true |
+| Loop closure BIEVR | NOT TESTED | backend ini tidak mengimplementasikannya |
+| Replay rosbag hardware pengguna | NOT TESTED | file belum tersedia pada workspace ini |
+| Hardware/Jetson/GUI/flight | NOT TESTED | tidak dioperasikan dalam validasi ini |
+
+Error gerakan lebih besar daripada saat diam. Gate fixture adalah regression
+gate awal berdasarkan skala map pixel 5 cm (3 pixel = 15 cm), bukan angka aman
+penerbangan. Tidak ada klaim bahwa error 12,78 cm memenuhi kebutuhan drone.
+Alignment evaluasi hanya yaw awal dan translasi; roll/pitch tidak diselaraskan
+menggunakan acuan. Semua fase wajib punya sampel estimasi; dunia yang tidak
+bergerak tidak bisa PASS tes gerakan.
+
+Latency callback input sampai hasil adapter pada host yang sama: p50 **83,49
+ms**, p95 **117,46 ms**, maksimum **146,81 ms**. Ini waktu nyata, bukan waktu
+simulasi dan bukan latency akuisisi sensor-ke-layar. Timing rata-rata internal
+upstream pada run akhir: konversi 0,164 ms, filter 0,202 ms, preintegrasi 0,116
+ms, deskew 0,237 ms, sampling 2,027 ms, registrasi 16,618 ms, peta 8,257 ms,
+optimasi IMU 4,663 ms, publish 0,504 ms; total step 31,659 ms. Masing-masing
+counter tahap dapat berbeda selama inisialisasi, sehingga mean tahap tidak
+harus tepat menjumlah menjadi mean total. p50/p95 tahap internal tidak tersedia.
+Driver/jaringan nyata, GUI, planner, kontrol, dan publikasi setpoint FCU belum
+diukur/dijalankan. Drop recorder 0 tidak membuktikan UDP/DDS bebas kehilangan.
+
+Artefak lokal:
+
+- Ringkasan JSON/JUnit/grafik: `reports/slam_test/bievr_validation_20261125/`.
+- Diam: `reports/slam_test/bievr_gazebo_stationary_20261125_e/`.
+- Gerakan dan dropout akhir: `reports/slam_test/bievr_gazebo_accepted_20261125/`.
+- Dalam folder run terdapat `result.json`, `accuracy.jsonl`, `reference.jsonl`,
+  `fixture_snapshot.json`, log Gazebo/LIO, konfigurasi/manifest, trajectory TUM,
+  dan `session/raw_bag/`. Folder reports diabaikan Git; ringkasan ini dibawa
+  bersama source agar batas validasinya tetap dapat dibaca dari clone Jetson.
+
+Masalah yang ditemukan dan diperbaiki selama pengujian:
+
+- Build Ceres shared dengan Schur specialization off gagal pada simbol helper;
+  build static PIC terisolasi berhasil tanpa mengubah dependency sistem.
+- Fixture awal mendeklarasikan ulang `use_sim_time` dan menunggu clock ROS
+  sebelum meneruskan clock. Parameter kini di-set dan drain memakai steady timer.
+- Enum PointCloudPacked Gazebo dimulai dari 0, sedangkan ROS PointField dari 1;
+  konversi eksplisit dan regression test mencegah FLOAT32 terbaca sebagai UINT32.
+- Nilai numpy.bool_ dari gate gerakan tidak dapat ditulis sebagai JSON; kini
+  dikonversi ke bool Python dan diuji, termasuk dunia yang tidak bergerak.
+- Fixture ICP lama bergantung jeda tetap dan sempat gagal saat CPU menjalankan
+  Gazebo. Kini menunggu scan diproses serta kesiapan evaluator dengan timeout,
+  bukan mengubah gate algoritma/hardware.
+
+Keterbatasan: sensor simulasi berupa ray grid reguler 360x16, FOV -7..52°,
+noise range 1 cm, scan serentak, bukan firing pattern nonrepetitif MID-360.
+Exception t=0 hanya mode simulation; kualitas deskew rolling acquisition nyata,
+kalibrasi, timestamp dan versi driver Jetson, CPU/suhu Jetson, serta keselamatan
+penerbangan tetap memerlukan validasi hardware pasif dan pengukuran independen.

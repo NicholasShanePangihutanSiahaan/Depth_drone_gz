@@ -75,8 +75,10 @@ class BenchNode(Node):
         super().__init__(name)
         self.c = {k: self.declare_parameter(k, value).value for k, value in DEFAULTS.items()}
         mode = self.c['mode']
-        if mode not in ('hardware', 'replay'):
-            raise ValueError('mode must be hardware or replay')
+        if mode not in ('hardware', 'replay', 'simulation'):
+            raise ValueError('mode must be hardware, replay or simulation')
+        if mode == 'simulation' and not self.get_parameter('use_sim_time').value:
+            raise ValueError('simulation requires use_sim_time=true')
         if mode == 'hardware' and self.get_parameter('use_sim_time').value:
             raise ValueError('hardware refuses use_sim_time=true')
         if self.c['cloud_type'] not in ('sensor_msgs/msg/PointCloud2', 'livox_ros_driver2/msg/CustomMsg'):
@@ -85,7 +87,7 @@ class BenchNode(Node):
             topic = self.c[key]
             if not topic.startswith('/') or topic.startswith('/lidar_test/'):
                 raise ValueError('input topics must be absolute and outside /lidar_test')
-            if mode == 'hardware' and any(s in topic.lower() for s in ('simulation', 'ground_truth', 'mock')):
+            if mode == 'hardware' and (topic.startswith('/sim/') or any(s in topic.lower() for s in ('simulation', 'ground_truth', 'mock'))):
                 raise ValueError('hardware refuses simulator topic names')
         if mode == 'hardware' and not self.c['allowed_publishers']:
             raise ValueError('hardware requires an explicit driver publisher allowlist')
@@ -109,9 +111,9 @@ class BenchNode(Node):
             self.guard_reason = ''
             return
         errors = []
-        if self.get_parameter('use_sim_time').value:
+        if self.c['mode'] == 'hardware' and self.get_parameter('use_sim_time').value:
             errors.append('simulation_time_forbidden')
-        if '/clock' in dict(self.get_topic_names_and_types()):
+        if self.c['mode'] == 'hardware' and '/clock' in dict(self.get_topic_names_and_types()):
             errors.append('clock_topic_present_use_isolated_hardware_domain')
         graph = {}
         for topic in (self.c['cloud_topic'], self.c['imu_topic']):
